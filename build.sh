@@ -33,12 +33,14 @@ swiftc \
     -o "${MACOS_DIR}/${APP_NAME}" \
     truefs/*.swift
 
-echo "==> Bundling frida-inject and the script"
-# frida-inject runs truefs.js inside the target app. Both must ship with us.
-[ -f vendor/frida-inject ] || ./fetch-frida.sh
-cp vendor/frida-inject "${RESOURCES_DIR}/frida-inject"
-chmod +x "${RESOURCES_DIR}/frida-inject"
-cp truefs.js "${RESOURCES_DIR}/truefs.js"
+echo "==> Compiling injected payload"
+# Loaded into *target* apps, not into truefs. See inject/truefs-inject.m.
+clang -dynamiclib -fobjc-arc -O2 \
+    -target "arm64-apple-macosx${DEPLOYMENT_TARGET}" \
+    -framework Cocoa \
+    -o "${RESOURCES_DIR}/truefs-inject.dylib" \
+    inject/truefs-inject.m
+codesign --force --sign - "${RESOURCES_DIR}/truefs-inject.dylib" 2>&1 | sed 's/^/    /'
 
 echo "==> Assembling bundle"
 cp truefs/Info.plist "${APP_BUNDLE}/Contents/Info.plist"

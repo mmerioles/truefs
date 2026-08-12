@@ -3,66 +3,58 @@
 Press **⌥⌘F** to make the focused window fill the whole screen — including behind the notch.
 Press again to restore it.
 
-Works in **any** app. Nothing on disk is modified.
-
-## ⚠️ Requires SIP disabled
-
-macOS does not let one app resize another app's window into the notch area. The only way past
-it is to run code inside the target app, and macOS blocks that for any app with the Hardened
-Runtime — which is every app worth using — unless System Integrity Protection is off.
-
-**This meaningfully weakens your Mac's security.** Decide accordingly.
-
-<details>
-<summary>How to disable SIP</summary>
-
-1. Shut down
-2. Hold the power button until "Loading startup options"
-3. **Options → Continue → Utilities → Terminal**
-4. Run `csrutil disable`, confirm, then reboot
-
-Re-enable any time with `csrutil enable` from the same place.
-</details>
+Menu-bar app. No permissions, no dependencies.
 
 ## Install
 
 1. Download **truefs.dmg** from [Releases](https://github.com/mmerioles/truefs/releases)
 2. Drag **truefs** to Applications
-3. Open it, then menu bar → **Enable Passwordless Toggle** (one admin prompt)
+3. Open it
 
-Then press **⌥⌘F** in any app.
+> macOS will say it's from an unidentified developer. Right-click in Applications →
+> **Open** → **Open**. Once only.
 
-> macOS will say truefs is from an unidentified developer. Right-click it in Applications →
-> **Open** → **Open**. Only needed once.
+## Use
 
-## How it works
+Menu bar → **Set Up an App…** → pick an app. It restarts once.
 
-`frida-inject` attaches to the frontmost app and runs [`truefs.js`](truefs.js) inside it, which
-makes the window borderless, auto-hides the menu bar, and sets the frame to the full display.
-Only the app itself can do this, which is why the code has to run in there.
+From then on, launch that app however you normally do and press **⌥⌘F**.
 
-Injection needs root, so truefs adds a sudoers rule scoped to its own `frida-inject` helper —
-not a blanket NOPASSWD.
+## Apps that can't be set up
 
-Based on [Alin Panaitiu's write-up](https://notes.alinpanaitiu.com/Fullscreen%20apps%20above%20the%20MacBook%20notch),
-with two fixes: `maxSize` is lifted (AppKit derives it from the screen's *visible* frame, so
-without it the window lands 39pt short) and the window is forced to stay key (borderless windows
-otherwise lose keyboard focus).
+truefs refuses these before touching anything, and tells you why:
 
-## Build from source
+- **Discord, Slack, Chrome** — signed with entitlements tied to their developer's Apple team.
+  Only that developer can sign them.
+- **Safari, Finder, Mail, TextEdit** — on the sealed system volume.
+
+Works on Obsidian, VS Code, iTerm, Spotify, and most other apps.
+
+## Undo
+
+Menu bar → **Undo App Setup…** restores the originals. Do this before deleting truefs.
+
+## Why setup is needed
+
+macOS won't let one app move another app's window into the notch area — it's blocked in AppKit
+and again in WindowServer. The only way past it is to run code inside the app itself, so truefs
+adds a small add-on and re-signs it.
+
+The app keeps its Hardened Runtime and its own entitlements; truefs only adds the two that
+permit loading the add-on. A full backup is taken first, and setup test-launches the app — if it
+doesn't start, the original is put back automatically.
+
+## Build
 
 ```bash
-./build.sh        # -> build/truefs.app  (downloads frida-inject on first run)
+./build.sh        # -> build/truefs.app
 ./make-dmg.sh     # -> build/truefs.dmg
 ```
 
-Requires macOS 13+.
+macOS 13+.
 
 ## Troubleshooting
 
 ```bash
 log stream --predicate 'subsystem == "com.truefs.app"' --level debug
 ```
-
-⌥⌘F does nothing — check SIP is actually off (`csrutil status`) and that Passwordless Toggle is
-enabled in the menu.

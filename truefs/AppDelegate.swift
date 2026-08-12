@@ -13,15 +13,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var statusItem: NSStatusItem?
     private let hotKeyManager = HotKeyManager()
+    private let injection = InjectionBridge()
     private let hud = HUD()
 
     /// The last app that was frontmost and wasn't us. Clicking our menu-bar
     /// item can steal focus, so we cannot just ask at the moment of the toggle.
     private var lastFrontmostApp: NSRunningApplication?
 
-    private var sudoItem: NSMenuItem?
+    private var undoSetupItem: NSMenuItem?
 
-    /// Coarse debounce so a held or repeated hotkey cannot stack injections.
+    /// Coarse debounce so a held hotkey cannot stack toggles.
     private var lastToggle: CFAbsoluteTime = 0
 
     // MARK: - Lifecycle
@@ -31,6 +32,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         guard checkInstalledLocation() else { return }
 
+        // Set-up apps reference the payload at a fixed path outside our bundle,
+        // so refresh it on every launch: that is how an upgraded truefs updates
+        // the payload for apps set up by an older version.
+        AppSetup.installPayload()
+
         observeFrontmostApp()
         setUpStatusItem()
 
@@ -38,11 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.toggle()
         }
 
-        if !Injector.isSIPDisabled {
-            Log.app.notice("SIP is enabled; injection will not work")
-        }
         showWelcomeOnFirstLaunch()
-
         Log.app.info("truefs ready — press ⌥⌘F")
     }
 
@@ -83,7 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
 
-    // MARK: - Status item
+    // MARK: - Menu
 
     private func setUpStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -99,18 +101,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
 
-        let toggleItem = NSMenuItem(title: "Toggle Fullscreen", action: #selector(toggleFromMenu), keyEquivalent: "f")
-        toggleItem.keyEquivalentModifierMask = [.command, .option]
-        toggleItem.target = self
-        menu.addItem(toggleItem)
+        let toggle = NSMenuItem(title: "Toggle Fullscreen", action: #selector(toggleFromMenu), keyEquivalent: "f")
+        toggle.keyEquivalentModifierMask = [.command, .option]
+        toggle.target = self
+        menu.addItem(toggle)
 
         menu.addItem(.separator())
 
-        let sudo = NSMenuItem(title: "Enable Passwordless Toggle…", action: #selector(toggleSudoRule), keyEquivalent: "")
-        sudo.target = self
-        sudo.toolTip = "Injection needs root. This grants it for truefs's helper only, once."
-        menu.addItem(sudo)
-        sudoItem = sudo
+        let setUp = NSMenuItem(title: "Set Up an App…", action: #selector(setUpApp), keyEquivalent: "")
+        setUp.target = self
+        setUp.toolTip = "One-off. Afterwards ⌥⌘F works in that app every time you launch it."
+        menu.addItem(setUp)
+
+        let undo = NSMenuItem(title: "Undo App Setup…", action: #selector(undoAppSetup), keyEquivalent: "")
+        undo.target = self
+        menu.addItem(undo)
+        undoSetupItem = undo
+
+        menu.addItem(.separator())
 
         let launch = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         launch.target = self
@@ -131,21 +139,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenuState()
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
-        refreshMenuState()
-    }
+    func menuWillOpen(_ menu: NSMenu) { refreshMenuState() }
 
     private func refreshMenuState() {
-        let installed = Injector.hasSudoersRule
-        sudoItem?.state = installed ? .on : .off
-        sudoItem?.title = installed ? "Passwordless Toggle Enabled" : "Enable Passwordless Toggle…"
+        let count = AppSetup.preparedApps().count
+        undoSetupItem?.isEnabled = count > 0
+        undoSetupItem?.title = count > 0 ? "Undo App Setup (\(count))…" : "Undo App Setup…"
     }
 
     // MARK: - Toggle
 
     private func toggle() {
         let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastToggle > 0.35 else { return }
+        guard now - lastToggle > 0.25 else { return }
         lastToggle = now
 
         let selfPID = ProcessInfo.processInfo.processIdentifier
@@ -154,62 +160,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .first { $0.processIdentifier != selfPID && !$0.isTerminated }
 
         guard let target else { return }
-        let name = target.localizedName ?? "that app"
+        let name = target.localizedName ?? "That app"
 
-        // Injection blocks for a moment; keep the UI responsive.
         Task {
-            switch Injector.toggle(pid: target.processIdentifier) {
-            case .success:
-                break
+            // A set-up app answers and does the work itself. Silence means it
+            // has not been set up.
+            if await injection.toggle(pid: target.processIdentifier) { return }
 
-            case .needsSIPDisabled:
-                hud.show("truefs needs SIP disabled",
-                         detail: "macOS blocks injecting into apps while System Integrity "
-                               + "Protection is on. See the README for how to turn it off.",
-                         duration: 5)
-
-            case .needsPassword:
-                hud.show("truefs needs permission once",
-                         detail: "Open the truefs menu → Enable Passwordless Toggle.",
-                         duration: 5)
-
-            case .failed(let reason):
-                hud.show("Couldn't toggle \(name)", detail: reason, duration: 5)
-            }
+            let canSetUp = target.bundleURL.map { !AppSetup.isSystemApp($0) } ?? false
+            hud.show(
+                canSetUp ? "\(name) isn't set up yet" : "\(name) can't be set up",
+                detail: canSetUp
+                    ? "Open the truefs menu → Set Up an App… and choose \(name). You only do this once."
+                    : "macOS system apps can't be modified, so \(name) can't do true fullscreen."
+            )
         }
     }
 
     @objc private func toggleFromMenu() { toggle() }
 
-    // MARK: - Menu actions
+    // MARK: - App setup
 
-    @objc private func toggleSudoRule() {
+    @objc private func setUpApp() {
         NSApp.activate(ignoringOtherApps: true)
 
-        if Injector.hasSudoersRule {
-            Injector.removeSudoersRule()
-        } else {
-            let alert = NSAlert()
-            alert.messageText = "Enable passwordless toggle?"
-            alert.informativeText = """
-                Injecting into another app requires root, and a menu-bar app can't \
-                ask for a password each time.
+        let panel = NSOpenPanel()
+        panel.title = "Set Up an App for truefs"
+        panel.message = "Choose an app. ⌥⌘F will then work in it every time you launch it."
+        panel.prompt = "Set Up"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
 
-                truefs will add a rule allowing only its own frida-inject helper to \
-                run as root without a password. You'll be asked to authorise once.
-                """
-            alert.alertStyle = .informational
-            alert.addButton(withTitle: "Continue")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let name = url.deletingPathExtension().lastPathComponent
 
-            if case .failed(let reason) = Injector.installSudoersRule() {
-                showAlert("Could not enable it", reason, style: .warning)
-            }
+        if AppSetup.isPrepared(url) {
+            showAlert("\(name) is already set up", "Just press ⌥⌘F in it.", style: .informational)
+            return
         }
-        refreshMenuState()
-        NSApp.setActivationPolicy(.accessory)
+
+        // This rewrites a real application. Say so before doing it, not after.
+        let confirm = NSAlert()
+        confirm.messageText = "Set up \(name)?"
+        confirm.informativeText = """
+            truefs will re-sign \(name) so it can load a small add-on at launch. \
+            A full backup is taken first, and if the app doesn't survive it is \
+            put back automatically.
+
+            You can undo this any time from the truefs menu.
+            """
+        confirm.alertStyle = .warning
+        confirm.addButton(withTitle: "Set Up \(name)")
+        confirm.addButton(withTitle: "Cancel")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+        Task {
+            // Verifies by actually launching it, and rolls back if it fails.
+            let result = await AppSetup.prepareAndVerifyLaunch(url)
+            switch result {
+            case .success:
+                showAlert("\(name) is ready",
+                          "Press ⌥⌘F in it — and every time you launch it from now on.",
+                          style: .informational)
+            case .failed(let reason):
+                showAlert("Could not set up \(name)", reason, style: .warning)
+            }
+            refreshMenuState()
+        }
     }
+
+    @objc private func undoAppSetup() {
+        NSApp.activate(ignoringOtherApps: true)
+
+        let prepared = AppSetup.preparedApps()
+        guard !prepared.isEmpty else {
+            showAlert("No apps are set up", "Nothing to undo.", style: .informational)
+            return
+        }
+
+        let names = prepared.map { $0.deletingPathExtension().lastPathComponent }
+        let alert = NSAlert()
+        alert.messageText = "Undo setup for all apps?"
+        alert.informativeText = "This restores the original versions of:\n\n"
+            + names.map { "  • \($0)" }.joined(separator: "\n")
+        alert.addButton(withTitle: "Undo All")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        AppSetup.restoreAll()
+        showAlert("Restored", "Those apps are back to their original versions.", style: .informational)
+        refreshMenuState()
+    }
+
+    // MARK: - Misc
 
     private func showWelcomeOnFirstLaunch() {
         let key = "HasShownWelcome"
@@ -218,26 +263,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-
-        if !Injector.isSIPDisabled {
-            alert.messageText = "truefs needs System Integrity Protection off"
-            alert.informativeText = """
-                macOS won't let any app resize another app's window into the notch \
-                area unless SIP is disabled. That's a real reduction in system \
-                security — the README explains what it involves.
-
-                Until then, ⌥⌘F won't do anything.
-                """
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "OK")
-            alert.runModal()
-        } else {
-            alert.messageText = "truefs is running in your menu bar"
-            alert.informativeText = "Press ⌥⌘F in any app to fill the whole screen, notch included."
-            alert.addButton(withTitle: "Enable Passwordless Toggle…")
-            alert.addButton(withTitle: "Later")
-            if alert.runModal() == .alertFirstButtonReturn { toggleSudoRule() }
-        }
+        alert.messageText = "truefs is running in your menu bar"
+        alert.informativeText = """
+            Set up an app once, and ⌥⌘F will make its windows fill the whole \
+            screen — including behind the notch — every time you launch it.
+            """
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Set Up an App…")
+        alert.addButton(withTitle: "Later")
+        if alert.runModal() == .alertFirstButtonReturn { setUpApp() }
         NSApp.setActivationPolicy(.accessory)
     }
 
@@ -260,8 +294,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
-
-    // MARK: - Launch at login
 
     @objc private func toggleLaunchAtLogin() {
         do {
