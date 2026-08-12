@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let hotKeyManager = HotKeyManager()
     private let windowManager = WindowManager()
     private let onboarding = PermissionOnboarding()
+    private let hud = HUD()
 
     /// The last app that was frontmost and wasn't us. Clicking our menu-bar
     /// item can steal focus, so we cannot rely on asking NSWorkspace at the
@@ -44,6 +45,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         windowManager.onPermissionNeeded = { [weak self] in
             self?.onboarding.present()
+        }
+
+        windowManager.onNotPrepared = { [weak self] appName, canBePrepared in
+            if canBePrepared {
+                self?.hud.show(
+                    "\(appName) isn't set up for truefs",
+                    detail: "Run  ./truefs-prepare.sh \"\(appName)\"  then start it with "
+                          + "./truefs-launch.sh"
+                )
+            } else {
+                self?.hud.show(
+                    "\(appName) can't be set up for truefs",
+                    detail: "macOS system apps can't be modified. Turn on Fallback Mode in the "
+                          + "truefs menu to resize it anyway (it won't reach the notch)."
+                )
+            }
         }
 
         hotKeyManager.register { [weak self] in

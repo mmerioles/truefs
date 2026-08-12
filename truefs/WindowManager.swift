@@ -42,6 +42,12 @@ final class WindowManager {
     /// hotkey and nothing happened.
     var onPermissionNeeded: (() -> Void)?
 
+    /// Called when the hotkey could not do anything because that app has not
+    /// been prepared and fallback mode is off. `canBePrepared` is false for
+    /// system apps, which live on a sealed volume and can never be prepared —
+    /// telling the user to run prepare on those would just waste their time.
+    var onNotPrepared: ((_ appName: String, _ canBePrepared: Bool) -> Void)?
+
     /// Opt-in, off by default.
     ///
     /// The fallback is the ONLY reason truefs would ever ask for Accessibility,
@@ -93,6 +99,9 @@ final class WindowManager {
                     \(appName, privacy: .public) is not prepared and fallback mode is off. \
                     Run truefs-prepare.sh for true fullscreen, or enable Fallback Mode in the menu.
                     """)
+                // Say so on screen. A hotkey that does nothing silently is
+                // indistinguishable from a broken app.
+                onNotPrepared?(appName, Self.canBePrepared(app))
                 return
             }
 
@@ -119,6 +128,13 @@ final class WindowManager {
                 await enterTruefs(window: window, key: key, appName: appName)
             }
         }
+    }
+
+    /// Apps on the sealed system volume (Safari, Finder, Mail, TextEdit…)
+    /// cannot be re-signed, so they can never be prepared.
+    private static func canBePrepared(_ app: NSRunningApplication) -> Bool {
+        guard let path = app.bundleURL?.path else { return false }
+        return !path.hasPrefix("/System/")
     }
 
     /// Never target truefs itself. If our own menu click stole focus, fall
