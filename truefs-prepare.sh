@@ -100,21 +100,55 @@ else
 fi
 
 # --------------------------------------------------------------- re-sign ---
+# Nested code must be signed before the bundle that contains it, or the outer
+# signature is invalid. Deepest-first. Apps with many helpers (browsers,
+# Electron) have dozens of these.
+echo "==> Re-signing nested code"
+NESTED_FAILED=0
+while IFS= read -r -d '' item; do
+    codesign --force --sign "$IDENTITY" "$item" >/dev/null 2>&1 || NESTED_FAILED=1
+done < <(find "$TARGET/Contents" -depth \
+             \( -name "*.app" -o -name "*.framework" -o -name "*.xpc" \
+                -o -name "*.appex" -o -name "*.dylib" \) -print0 2>/dev/null)
+[ "$NESTED_FAILED" = "1" ] && echo "    (some nested items could not be signed)"
+
 # Preserve existing entitlements where we can, but drop the Hardened Runtime
 # so DYLD_INSERT_LIBRARIES is honoured.
 ENT_FILE="$(mktemp -t truefs-ent).xml"
+# `|| true` matters: with `set -e -o pipefail` a codesign failure would abort
+# the script here, skipping the verification and restore below and leaving the
+# app half-signed with a stale backup. Let it fail, then check the result.
 if codesign -d --entitlements - --xml "$TARGET" > "$ENT_FILE" 2>/dev/null && [ -s "$ENT_FILE" ]; then
-    echo "==> Re-signing with existing entitlements, without Hardened Runtime"
-    codesign --force --sign "$IDENTITY" --entitlements "$ENT_FILE" "$TARGET" 2>&1 | sed 's/^/    /'
+    echo "==> Re-signing app with existing entitlements, without Hardened Runtime"
+    { codesign --force --sign "$IDENTITY" --entitlements "$ENT_FILE" "$TARGET" 2>&1 || true; } | sed 's/^/    /'
 else
-    echo "==> Re-signing (no prior entitlements), without Hardened Runtime"
-    codesign --force --sign "$IDENTITY" "$TARGET" 2>&1 | sed 's/^/    /'
+    echo "==> Re-signing app, without Hardened Runtime"
+    { codesign --force --sign "$IDENTITY" "$TARGET" 2>&1 || true; } | sed 's/^/    /'
 fi
 rm -f "$ENT_FILE"
 
+# ------------------------------------------------------------------ verify ---
+# Do not claim success without checking. Both the Hardened Runtime and library
+# validation block DYLD_INSERT_LIBRARIES; if either survived, injection will
+# silently do nothing later, which is far more confusing than failing here.
+FLAGS="$(codesign -dv "$TARGET" 2>&1 | grep -o 'flags=[^ ]*' || true)"
+if echo "$FLAGS" | grep -qE "runtime|library-validation"; then
+    echo
+    echo "FAILED: $APP_NAME could not be re-signed — it still has ${FLAGS}."
+    echo "Restoring the original so the app is left exactly as it was."
+    rm -rf "$TARGET"
+    ditto "${BACKUP_DIR}/${APP_NAME}.app" "$TARGET"
+    rm -rf "${BACKUP_DIR}/${APP_NAME}.app"
+    echo
+    echo "Some apps refuse to be re-signed. Chrome and other apps with strict"
+    echo "nested signing requirements are common cases. Try a simpler app such"
+    echo "as Obsidian, or use Fallback Mode in the truefs menu for this one."
+    exit 1
+fi
+
 echo
-echo "Prepared $APP_NAME."
-echo "Launch it with injection enabled:"
+echo "Prepared $APP_NAME (${FLAGS})."
+echo "Start it this way from now on:"
 echo
 echo "    ./truefs-launch.sh \"$APP_NAME\""
 echo
