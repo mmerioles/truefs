@@ -2,7 +2,7 @@
 //  AppDelegate.swift
 //  truefs
 //
-//  Menu-bar presence, lifecycle, and wiring.
+//  Menu bar, hotkey, and the toggle. That is the whole app.
 //
 
 import AppKit
@@ -13,95 +13,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var statusItem: NSStatusItem?
     private let hotKeyManager = HotKeyManager()
-    private let windowManager = WindowManager()
-    private let onboarding = PermissionOnboarding()
     private let hud = HUD()
 
     /// The last app that was frontmost and wasn't us. Clicking our menu-bar
-    /// item can steal focus, so we cannot rely on asking NSWorkspace at the
-    /// moment the user picks "Toggle truefs".
+    /// item can steal focus, so we cannot just ask at the moment of the toggle.
     private var lastFrontmostApp: NSRunningApplication?
 
-    private var toggleItem: NSMenuItem?
-    private var restoreAllItem: NSMenuItem?
-    private var permissionItem: NSMenuItem?
-    private var launchAtLoginItem: NSMenuItem?
-    private var fallbackItem: NSMenuItem?
-    private var undoSetupItem: NSMenuItem?
+    private var sudoItem: NSMenuItem?
+
+    /// Coarse debounce so a held or repeated hotkey cannot stack injections.
+    private var lastToggle: CFAbsoluteTime = 0
 
     // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Belt and braces: Info.plist carries LSUIElement, but setting the
-        // policy here means the app is still Dock-less if it is launched from
-        // a bundle that somehow lost the key.
         NSApp.setActivationPolicy(.accessory)
 
-        // Prepared apps reference the payload at a fixed path outside our
-        // bundle, so refresh it on every launch: that is how an upgraded
-        // truefs updates the payload for apps prepared by an older version.
-        AppSetup.installPayload()
+        guard checkInstalledLocation() else { return }
 
         observeFrontmostApp()
         setUpStatusItem()
-
-        windowManager.onStateChange = { [weak self] in
-            self?.refreshMenuState()
-        }
-
-        windowManager.onPermissionNeeded = { [weak self] in
-            self?.onboarding.present()
-        }
-
-        windowManager.onMessage = { [weak self] title, detail in
-            self?.hud.show(title, detail: detail)
-        }
-
-        windowManager.onNotPrepared = { [weak self] appName, canBePrepared in
-            if canBePrepared {
-                self?.hud.show(
-                    "\(appName) isn't set up for truefs",
-                    detail: "Open the truefs menu → Set Up an App… and choose \(appName). "
-                          + "You only do this once."
-                )
-            } else {
-                self?.hud.show(
-                    "\(appName) can't be set up for truefs",
-                    detail: "macOS system apps can't be modified. Turn on Fallback Mode in the "
-                          + "truefs menu to resize it anyway (it won't reach the notch)."
-                )
-            }
-        }
 
         hotKeyManager.register { [weak self] in
             self?.toggle()
         }
 
-        onboarding.onGranted = { [weak self] in
-            self?.refreshMenuState()
+        if !Injector.isSIPDisabled {
+            Log.app.notice("SIP is enabled; injection will not work")
         }
-
-        // Deliberately no permission request here. truefs needs none for what
-        // it is actually for: true fullscreen is a notification to a prepared
-        // app. Accessibility is requested only if the user turns on Fallback
-        // Mode from the menu.
-        if windowManager.fallbackEnabled && !AccessibilityManager.isTrusted {
-            Log.app.notice("Fallback mode is on but Accessibility is not granted; showing setup")
-            onboarding.presentIfNeeded()
-        }
-
-        guard checkInstalledLocation() else { return }
-
         showWelcomeOnFirstLaunch()
 
         Log.app.info("truefs ready — press ⌥⌘F")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        // Never leave a user's windows resized after we exit.
-        windowManager.restoreAllForTermination()
         hotKeyManager.unregister()
-        Log.app.info("truefs terminating; windows restored")
     }
 
     private func observeFrontmostApp() {
@@ -117,161 +63,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: - Status item
-
-    private func setUpStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-
-        if let button = item.button {
-            button.image = Self.statusImage()
-            button.image?.isTemplate = true
-            button.toolTip = "truefs — ⌥⌘F to toggle true fullscreen"
-        }
-
-        let menu = NSMenu()
-        menu.delegate = self
-
-        let permission = NSMenuItem(
-            title: "Grant Accessibility Permission…",
-            action: #selector(grantPermission),
-            keyEquivalent: ""
-        )
-        permission.target = self
-        menu.addItem(permission)
-        permissionItem = permission
-
-        let fallback = NSMenuItem(
-            title: "Fallback Mode (needs Accessibility)",
-            action: #selector(toggleFallbackMode),
-            keyEquivalent: ""
-        )
-        fallback.target = self
-        fallback.toolTip = """
-            Off by default. truefs needs no permissions for true fullscreen. \
-            Turning this on lets it resize unprepared apps too, which requires \
-            Accessibility access.
-            """
-        menu.addItem(fallback)
-        fallbackItem = fallback
-
-        let toggle = NSMenuItem(title: "Toggle truefs", action: #selector(toggleFromMenu), keyEquivalent: "f")
-        toggle.keyEquivalentModifierMask = [.command, .option]
-        toggle.target = self
-        menu.addItem(toggle)
-        toggleItem = toggle
-
-        let restoreAll = NSMenuItem(title: "Restore All Windows", action: #selector(restoreAll), keyEquivalent: "")
-        restoreAll.target = self
-        menu.addItem(restoreAll)
-        restoreAllItem = restoreAll
-
-        menu.addItem(.separator())
-
-        let setUp = NSMenuItem(title: "Set Up an App…", action: #selector(setUpApp), keyEquivalent: "")
-        setUp.target = self
-        setUp.toolTip = "One-off. Afterwards ⌥⌘F works in that app every time you launch it."
-        menu.addItem(setUp)
-
-        let undo = NSMenuItem(title: "Undo App Setup…", action: #selector(undoAppSetup), keyEquivalent: "")
-        undo.target = self
-        menu.addItem(undo)
-        undoSetupItem = undo
-
-        menu.addItem(.separator())
-
-        let launch = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-        launch.target = self
-        menu.addItem(launch)
-        launchAtLoginItem = launch
-
-        let about = NSMenuItem(title: "About truefs", action: #selector(showAbout), keyEquivalent: "")
-        about.target = self
-        menu.addItem(about)
-
-        menu.addItem(.separator())
-
-        let quit = NSMenuItem(title: "Quit truefs", action: #selector(quit), keyEquivalent: "q")
-        quit.target = self
-        menu.addItem(quit)
-
-        item.menu = menu
-        statusItem = item
-        refreshMenuState()
-    }
-
-    /// SF Symbols vary by OS version, so fall back rather than ship a blank
-    /// menu-bar item on any machine.
-    private static func statusImage() -> NSImage? {
-        let candidates = ["rectangle.inset.filled", "macwindow", "rectangle"]
-        for name in candidates {
-            if let image = NSImage(systemSymbolName: name, accessibilityDescription: "truefs") {
-                return image
-            }
-        }
-        return nil
-    }
-
-    // MARK: - Menu state
-
-    func menuWillOpen(_ menu: NSMenu) {
-        windowManager.pruneDeadWindows()
-        refreshMenuState()
-    }
-
-    private func refreshMenuState() {
-        let trusted = AccessibilityManager.isTrusted
-        let fallback = windowManager.fallbackEnabled
-
-        fallbackItem?.state = fallback ? .on : .off
-
-        // Only relevant when the user has opted into the fallback: that is the
-        // only feature that needs the permission.
-        permissionItem?.isHidden = trusted || !fallback
-
-        // Always available — true fullscreen needs no permission.
-        toggleItem?.isEnabled = true
-
-        let count = windowManager.managedCount
-        restoreAllItem?.isEnabled = count > 0
-        restoreAllItem?.title = count > 0
-            ? "Restore All Windows (\(count))"
-            : "Restore All Windows"
-
-        launchAtLoginItem?.state = isLaunchAtLoginEnabled ? .on : .off
-
-        let prepared = AppSetup.preparedApps().count
-        undoSetupItem?.isEnabled = prepared > 0
-        undoSetupItem?.title = prepared > 0 ? "Undo App Setup (\(prepared))…" : "Undo App Setup…"
-    }
-
-    // MARK: - Actions
-
-    private func toggle() {
-        // No permission gate here: prepared apps are driven by notification and
-        // need no Accessibility grant. WindowManager asks for permission only
-        // if it has to fall back to the Accessibility path.
-        windowManager.toggleFrontmostWindow(preferredApp: lastFrontmostApp)
-    }
-
-    @objc private func toggleFromMenu() {
-        toggle()
-    }
-
-    @objc private func restoreAll() {
-        windowManager.restoreAll()
-    }
-
-    @objc private func grantPermission() {
-        onboarding.present()
-    }
-
-    /// Running straight from the mounted .dmg is an easy mistake and a bad
-    /// one: the volume is read-only, permissions granted there do not carry to
-    /// the copy in /Applications, and everything stops working the moment the
-    /// image is ejected. Catch it instead of letting the user debug it.
+    /// Running from the mounted .dmg is an easy mistake: it is read-only and
+    /// everything stops the moment the image is ejected.
     private func checkInstalledLocation() -> Bool {
-        let path = Bundle.main.bundlePath
-        guard path.hasPrefix("/Volumes/") else { return true }
+        guard Bundle.main.bundlePath.hasPrefix("/Volumes/") else { return true }
 
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
@@ -288,8 +83,134 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
 
-    /// A menu-bar app with no window gives no sign it started. Say hello once
-    /// and point at the only thing the user has to do.
+    // MARK: - Status item
+
+    private func setUpStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+
+        if let button = item.button {
+            button.image = NSImage(systemSymbolName: "rectangle.inset.filled",
+                                   accessibilityDescription: "truefs")
+                ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: "truefs")
+            button.image?.isTemplate = true
+            button.toolTip = "truefs — ⌥⌘F for true fullscreen"
+        }
+
+        let menu = NSMenu()
+        menu.delegate = self
+
+        let toggleItem = NSMenuItem(title: "Toggle Fullscreen", action: #selector(toggleFromMenu), keyEquivalent: "f")
+        toggleItem.keyEquivalentModifierMask = [.command, .option]
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        menu.addItem(.separator())
+
+        let sudo = NSMenuItem(title: "Enable Passwordless Toggle…", action: #selector(toggleSudoRule), keyEquivalent: "")
+        sudo.target = self
+        sudo.toolTip = "Injection needs root. This grants it for truefs's helper only, once."
+        menu.addItem(sudo)
+        sudoItem = sudo
+
+        let launch = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        launch.target = self
+        menu.addItem(launch)
+
+        let about = NSMenuItem(title: "About truefs", action: #selector(showAbout), keyEquivalent: "")
+        about.target = self
+        menu.addItem(about)
+
+        menu.addItem(.separator())
+
+        let quit = NSMenuItem(title: "Quit truefs", action: #selector(quit), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+
+        item.menu = menu
+        statusItem = item
+        refreshMenuState()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshMenuState()
+    }
+
+    private func refreshMenuState() {
+        let installed = Injector.hasSudoersRule
+        sudoItem?.state = installed ? .on : .off
+        sudoItem?.title = installed ? "Passwordless Toggle Enabled" : "Enable Passwordless Toggle…"
+    }
+
+    // MARK: - Toggle
+
+    private func toggle() {
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastToggle > 0.35 else { return }
+        lastToggle = now
+
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let target = [lastFrontmostApp, NSWorkspace.shared.frontmostApplication]
+            .compactMap { $0 }
+            .first { $0.processIdentifier != selfPID && !$0.isTerminated }
+
+        guard let target else { return }
+        let name = target.localizedName ?? "that app"
+
+        // Injection blocks for a moment; keep the UI responsive.
+        Task {
+            switch Injector.toggle(pid: target.processIdentifier) {
+            case .success:
+                break
+
+            case .needsSIPDisabled:
+                hud.show("truefs needs SIP disabled",
+                         detail: "macOS blocks injecting into apps while System Integrity "
+                               + "Protection is on. See the README for how to turn it off.",
+                         duration: 5)
+
+            case .needsPassword:
+                hud.show("truefs needs permission once",
+                         detail: "Open the truefs menu → Enable Passwordless Toggle.",
+                         duration: 5)
+
+            case .failed(let reason):
+                hud.show("Couldn't toggle \(name)", detail: reason, duration: 5)
+            }
+        }
+    }
+
+    @objc private func toggleFromMenu() { toggle() }
+
+    // MARK: - Menu actions
+
+    @objc private func toggleSudoRule() {
+        NSApp.activate(ignoringOtherApps: true)
+
+        if Injector.hasSudoersRule {
+            Injector.removeSudoersRule()
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "Enable passwordless toggle?"
+            alert.informativeText = """
+                Injecting into another app requires root, and a menu-bar app can't \
+                ask for a password each time.
+
+                truefs will add a rule allowing only its own frida-inject helper to \
+                run as root without a password. You'll be asked to authorise once.
+                """
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "Continue")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+            if case .failed(let reason) = Injector.installSudoersRule() {
+                showAlert("Could not enable it", reason, style: .warning)
+            }
+        }
+        refreshMenuState()
+        NSApp.setActivationPolicy(.accessory)
+    }
+
     private func showWelcomeOnFirstLaunch() {
         let key = "HasShownWelcome"
         guard !UserDefaults.standard.bool(forKey: key) else { return }
@@ -297,129 +218,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "truefs is running in your menu bar"
-        alert.informativeText = """
-            Set up an app once, and ⌥⌘F will make its windows fill the whole \
-            screen — including behind the notch — every time you launch it.
-            """
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "Set Up an App…")
-        alert.addButton(withTitle: "Later")
-        if alert.runModal() == .alertFirstButtonReturn {
-            setUpApp()
+
+        if !Injector.isSIPDisabled {
+            alert.messageText = "truefs needs System Integrity Protection off"
+            alert.informativeText = """
+                macOS won't let any app resize another app's window into the notch \
+                area unless SIP is disabled. That's a real reduction in system \
+                security — the README explains what it involves.
+
+                Until then, ⌥⌘F won't do anything.
+                """
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        } else {
+            alert.messageText = "truefs is running in your menu bar"
+            alert.informativeText = "Press ⌥⌘F in any app to fill the whole screen, notch included."
+            alert.addButton(withTitle: "Enable Passwordless Toggle…")
+            alert.addButton(withTitle: "Later")
+            if alert.runModal() == .alertFirstButtonReturn { toggleSudoRule() }
         }
         NSApp.setActivationPolicy(.accessory)
     }
 
-    @objc private func setUpApp() {
+    @objc private func showAbout() {
         NSApp.activate(ignoringOtherApps: true)
-
-        let panel = NSOpenPanel()
-        panel.title = "Set Up an App for truefs"
-        panel.message = "Choose an app. ⌥⌘F will then work in it every time you launch it."
-        panel.prompt = "Set Up"
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.allowedContentTypes = [.application]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let name = url.deletingPathExtension().lastPathComponent
-
-        if AppSetup.isPrepared(url) {
-            showAlert("\(name) is already set up", "Just press ⌥⌘F in it.", style: .informational)
-            return
-        }
-
-        // This rewrites a real application. Say so before doing it, not after.
-        let confirm = NSAlert()
-        confirm.messageText = "Set up \(name)?"
-        confirm.informativeText = """
-            truefs will re-sign \(name) so it can load a small add-on at launch. \
-            A full backup is taken first, and if the app doesn't survive it is \
-            put back automatically.
-
-            Some apps don't survive this — Electron apps such as Discord and \
-            Slack in particular. You can always undo it from the truefs menu.
-            """
-        confirm.alertStyle = .warning
-        confirm.addButton(withTitle: "Set Up \(name)")
-        confirm.addButton(withTitle: "Cancel")
-        guard confirm.runModal() == .alertFirstButtonReturn else { return }
-
-        // Setup re-signs the whole bundle, which takes a moment on large apps.
-        let progress = NSAlert()
-        progress.messageText = "Setting up \(name)…"
-        progress.informativeText = "Re-signing the app. This can take a few seconds."
-        progress.addButton(withTitle: "Cancel")
-        let progressWindow = progress.window
-        progressWindow.makeKeyAndOrderFront(nil)
-
-        Task {
-            // Verifies by actually launching it, and rolls back if it fails.
-            let result = await AppSetup.prepareAndVerifyLaunch(url)
-            progressWindow.close()
-
-            switch result {
-            case .success:
-                self.showAlert(
-                    "\(name) is ready",
-                    "It has been restarted and checked. Press ⌥⌘F in it — and every time you launch it from now on.",
-                    style: .informational)
-            case .failed(let reason):
-                self.showAlert("Could not set up \(name)", reason, style: .warning)
-            }
-            self.refreshMenuState()
-        }
-    }
-
-    /// The payload only loads at launch, so a running app has to restart once.
-    private func offerRelaunch(_ url: URL, name: String) {
-        let running = NSWorkspace.shared.runningApplications.first {
-            $0.bundleURL?.standardizedFileURL == url.standardizedFileURL
-        }
-
-        guard let running else {
-            showAlert("\(name) is ready",
-                      "Launch it as you normally would, then press ⌥⌘F.",
-                      style: .informational)
-            return
-        }
-
-        let alert = NSAlert()
-        alert.messageText = "\(name) is ready"
-        alert.informativeText = "It needs to restart once for this to take effect. From then on, launch it however you like."
-        alert.addButton(withTitle: "Restart \(name)")
-        alert.addButton(withTitle: "Later")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-
-        running.terminate()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
-        }
-    }
-
-    @objc private func undoAppSetup() {
-        NSApp.activate(ignoringOtherApps: true)
-
-        let prepared = AppSetup.preparedApps()
-        guard !prepared.isEmpty else {
-            showAlert("No apps are set up", "Nothing to undo.", style: .informational)
-            return
-        }
-
-        let names = prepared.map { $0.deletingPathExtension().lastPathComponent }
-        let alert = NSAlert()
-        alert.messageText = "Undo setup for all apps?"
-        alert.informativeText = "This restores the original, unmodified versions of:\n\n"
-            + names.map { "  • \($0)" }.joined(separator: "\n")
-        alert.addButton(withTitle: "Undo All")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-
-        AppSetup.restoreAll()
-        showAlert("Restored", "Those apps are back to their original versions.", style: .informational)
-        refreshMenuState()
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: "truefs",
+            .credits: NSAttributedString(
+                string: "⌥⌘F fills the entire physical display, including behind the notch.",
+                attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)]),
+        ])
     }
 
     private func showAlert(_ message: String, _ detail: String, style: NSAlert.Style) {
@@ -430,60 +259,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.runModal()
     }
 
-    @objc private func toggleFallbackMode() {
-        let enabling = !windowManager.fallbackEnabled
-        windowManager.fallbackEnabled = enabling
-
-        if enabling {
-            Log.app.info("Fallback mode enabled")
-            // Only now is Accessibility actually needed.
-            if !AccessibilityManager.isTrusted { onboarding.present() }
-        } else {
-            Log.app.info("Fallback mode disabled")
-            // Windows resized through the fallback are ours to put back.
-            windowManager.restoreAll()
-        }
-        refreshMenuState()
-    }
-
-    @objc private func showAbout() {
-        NSApp.activate(ignoringOtherApps: true)
-        NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationName: "truefs",
-            .credits: NSAttributedString(
-                string: """
-                    Toggle the focused window to fill the entire physical \
-                    display with ⌥⌘F — full width, under the Dock, and into \
-                    the notch for apps that permit it.
-                    """,
-                attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)]
-            ),
-        ])
-    }
-
-    @objc private func quit() {
-        NSApp.terminate(nil)
-    }
+    @objc private func quit() { NSApp.terminate(nil) }
 
     // MARK: - Launch at login
 
-    private var isLaunchAtLoginEnabled: Bool {
-        SMAppService.mainApp.status == .enabled
-    }
-
     @objc private func toggleLaunchAtLogin() {
         do {
-            if isLaunchAtLoginEnabled {
+            if SMAppService.mainApp.status == .enabled {
                 try SMAppService.mainApp.unregister()
-                Log.app.info("Disabled launch at login")
             } else {
                 try SMAppService.mainApp.register()
-                Log.app.info("Enabled launch at login")
             }
         } catch {
-            // Commonly fails for unsigned builds or apps outside /Applications.
-            Log.app.error("Launch at login change failed: \(error.localizedDescription, privacy: .public)")
+            Log.app.error("Launch at login failed: \(error.localizedDescription, privacy: .public)")
         }
-        refreshMenuState()
     }
 }
