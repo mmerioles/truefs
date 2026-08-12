@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionItem: NSMenuItem?
     private var launchAtLoginItem: NSMenuItem?
     private var fallbackItem: NSMenuItem?
+    private var undoSetupItem: NSMenuItem?
 
     // MARK: - Lifecycle
 
@@ -35,6 +36,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // policy here means the app is still Dock-less if it is launched from
         // a bundle that somehow lost the key.
         NSApp.setActivationPolicy(.accessory)
+
+        // Prepared apps reference the payload at a fixed path outside our
+        // bundle, so refresh it on every launch: that is how an upgraded
+        // truefs updates the payload for apps prepared by an older version.
+        AppSetup.installPayload()
 
         observeFrontmostApp()
         setUpStatusItem()
@@ -51,8 +57,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if canBePrepared {
                 self?.hud.show(
                     "\(appName) isn't set up for truefs",
-                    detail: "Run  ./truefs-prepare.sh \"\(appName)\"  then start it with "
-                          + "./truefs-launch.sh"
+                    detail: "Open the truefs menu → Set Up an App… and choose \(appName). "
+                          + "You only do this once."
                 )
             } else {
                 self?.hud.show(
@@ -79,6 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Log.app.notice("Fallback mode is on but Accessibility is not granted; showing setup")
             onboarding.presentIfNeeded()
         }
+
+        showWelcomeOnFirstLaunch()
 
         Log.app.info("truefs ready — press ⌥⌘F")
     }
@@ -153,6 +161,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        let setUp = NSMenuItem(title: "Set Up an App…", action: #selector(setUpApp), keyEquivalent: "")
+        setUp.target = self
+        setUp.toolTip = "One-off. Afterwards ⌥⌘F works in that app every time you launch it."
+        menu.addItem(setUp)
+
+        let undo = NSMenuItem(title: "Undo App Setup…", action: #selector(undoAppSetup), keyEquivalent: "")
+        undo.target = self
+        menu.addItem(undo)
+        undoSetupItem = undo
+
+        menu.addItem(.separator())
+
         let launch = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         launch.target = self
         menu.addItem(launch)
@@ -212,6 +232,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             : "Restore All Windows"
 
         launchAtLoginItem?.state = isLaunchAtLoginEnabled ? .on : .off
+
+        let prepared = AppSetup.preparedApps().count
+        undoSetupItem?.isEnabled = prepared > 0
+        undoSetupItem?.title = prepared > 0 ? "Undo App Setup (\(prepared))…" : "Undo App Setup…"
     }
 
     // MARK: - Actions
@@ -233,6 +257,128 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func grantPermission() {
         onboarding.present()
+    }
+
+    /// A menu-bar app with no window gives no sign it started. Say hello once
+    /// and point at the only thing the user has to do.
+    private func showWelcomeOnFirstLaunch() {
+        let key = "HasShownWelcome"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: key)
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "truefs is running in your menu bar"
+        alert.informativeText = """
+            Set up an app once, and ⌥⌘F will make its windows fill the whole \
+            screen — including behind the notch — every time you launch it.
+            """
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Set Up an App…")
+        alert.addButton(withTitle: "Later")
+        if alert.runModal() == .alertFirstButtonReturn {
+            setUpApp()
+        }
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    @objc private func setUpApp() {
+        NSApp.activate(ignoringOtherApps: true)
+
+        let panel = NSOpenPanel()
+        panel.title = "Set Up an App for truefs"
+        panel.message = "Choose an app. ⌥⌘F will then work in it every time you launch it."
+        panel.prompt = "Set Up"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let name = url.deletingPathExtension().lastPathComponent
+
+        if AppSetup.isPrepared(url) {
+            showAlert("\(name) is already set up", "Just press ⌥⌘F in it.", style: .informational)
+            return
+        }
+
+        // Setup re-signs the whole bundle, which takes a moment on large apps.
+        let progress = NSAlert()
+        progress.messageText = "Setting up \(name)…"
+        progress.informativeText = "Re-signing the app. This can take a few seconds."
+        progress.addButton(withTitle: "Cancel")
+        let progressWindow = progress.window
+        progressWindow.makeKeyAndOrderFront(nil)
+
+        DispatchQueue.main.async {
+            let result = AppSetup.prepare(url)
+            progressWindow.close()
+
+            switch result {
+            case .success:
+                self.offerRelaunch(url, name: name)
+            case .failed(let reason):
+                self.showAlert("Could not set up \(name)", reason, style: .warning)
+            }
+            self.refreshMenuState()
+        }
+    }
+
+    /// The payload only loads at launch, so a running app has to restart once.
+    private func offerRelaunch(_ url: URL, name: String) {
+        let running = NSWorkspace.shared.runningApplications.first {
+            $0.bundleURL?.standardizedFileURL == url.standardizedFileURL
+        }
+
+        guard let running else {
+            showAlert("\(name) is ready",
+                      "Launch it as you normally would, then press ⌥⌘F.",
+                      style: .informational)
+            return
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "\(name) is ready"
+        alert.informativeText = "It needs to restart once for this to take effect. From then on, launch it however you like."
+        alert.addButton(withTitle: "Restart \(name)")
+        alert.addButton(withTitle: "Later")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        running.terminate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        }
+    }
+
+    @objc private func undoAppSetup() {
+        NSApp.activate(ignoringOtherApps: true)
+
+        let prepared = AppSetup.preparedApps()
+        guard !prepared.isEmpty else {
+            showAlert("No apps are set up", "Nothing to undo.", style: .informational)
+            return
+        }
+
+        let names = prepared.map { $0.deletingPathExtension().lastPathComponent }
+        let alert = NSAlert()
+        alert.messageText = "Undo setup for all apps?"
+        alert.informativeText = "This restores the original, unmodified versions of:\n\n"
+            + names.map { "  • \($0)" }.joined(separator: "\n")
+        alert.addButton(withTitle: "Undo All")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        AppSetup.restoreAll()
+        showAlert("Restored", "Those apps are back to their original versions.", style: .informational)
+        refreshMenuState()
+    }
+
+    private func showAlert(_ message: String, _ detail: String, style: NSAlert.Style) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = detail
+        alert.alertStyle = style
+        alert.runModal()
     }
 
     @objc private func toggleFallbackMode() {

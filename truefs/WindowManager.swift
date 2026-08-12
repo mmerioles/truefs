@@ -97,7 +97,7 @@ final class WindowManager {
             guard fallbackEnabled else {
                 Log.window.notice("""
                     \(appName, privacy: .public) is not prepared and fallback mode is off. \
-                    Run truefs-prepare.sh for true fullscreen, or enable Fallback Mode in the menu.
+                    Use the truefs menu -> Set Up an App, or enable Fallback Mode.
                     """)
                 // Say so on screen. A hotkey that does nothing silently is
                 // indistinguishable from a broken app.
