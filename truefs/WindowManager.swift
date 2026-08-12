@@ -48,6 +48,9 @@ final class WindowManager {
     /// telling the user to run prepare on those would just waste their time.
     var onNotPrepared: ((_ appName: String, _ canBePrepared: Bool) -> Void)?
 
+    /// Anything else the user needs told on screen: title and detail.
+    var onMessage: ((_ title: String, _ detail: String) -> Void)?
+
     /// Opt-in, off by default.
     ///
     /// The fallback is the ONLY reason truefs would ever ask for Accessibility,
@@ -113,6 +116,14 @@ final class WindowManager {
 
             guard let window = AccessibilityManager.targetWindow(for: pid) else {
                 Log.window.notice("\(appName, privacy: .public) has no accessible window")
+                // Chrome in particular can refuse the Accessibility API
+                // outright (kAXErrorAPIDisabled) even when truefs is trusted,
+                // and then nothing we do has any effect. Say so.
+                onMessage?(
+                    "Can't control \(appName)",
+                    "\(appName) isn't responding to macOS accessibility, so its window can't be "
+                    + "resized. Quitting and reopening \(appName) usually fixes this."
+                )
                 return
             }
 
@@ -212,6 +223,21 @@ final class WindowManager {
 
         let actual = AccessibilityManager.frame(of: window) ?? .null
         report(actual: actual, requested: target, display: display, appName: appName, title: title)
+
+        // If the window did not move at all, the user pressed the hotkey and
+        // saw nothing happen. That is almost always an app already sitting at
+        // the largest frame the fallback can reach, so explain rather than
+        // leave them thinking truefs is broken.
+        if !actual.isNull, actual.equalTo(originalFrame) {
+            let blocked = display.hasNotch && actual.minY > display.bounds.minY + 1
+            onMessage?(
+                "\(appName) is already as big as it can get",
+                blocked
+                    ? "macOS won't let \(appName)'s window cross the notch. Only apps set up with "
+                      + "truefs can do that, and \(appName) can't be set up."
+                    : "Its window already fills the display."
+            )
+        }
     }
 
     // MARK: - Restore

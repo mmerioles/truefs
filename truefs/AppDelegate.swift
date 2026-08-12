@@ -53,6 +53,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.onboarding.present()
         }
 
+        windowManager.onMessage = { [weak self] title, detail in
+            self?.hud.show(title, detail: detail)
+        }
+
         windowManager.onNotPrepared = { [weak self] appName, canBePrepared in
             if canBePrepared {
                 self?.hud.show(
@@ -85,6 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Log.app.notice("Fallback mode is on but Accessibility is not granted; showing setup")
             onboarding.presentIfNeeded()
         }
+
+        guard checkInstalledLocation() else { return }
 
         showWelcomeOnFirstLaunch()
 
@@ -257,6 +263,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func grantPermission() {
         onboarding.present()
+    }
+
+    /// Running straight from the mounted .dmg is an easy mistake and a bad
+    /// one: the volume is read-only, permissions granted there do not carry to
+    /// the copy in /Applications, and everything stops working the moment the
+    /// image is ejected. Catch it instead of letting the user debug it.
+    private func checkInstalledLocation() -> Bool {
+        let path = Bundle.main.bundlePath
+        guard path.hasPrefix("/Volumes/") else { return true }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Move truefs to Applications first"
+        alert.informativeText = """
+            truefs is running from the disk image, where it can't work properly.
+
+            Drag truefs into the Applications folder, then open it from there.
+            """
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Quit")
+        alert.runModal()
+        NSApp.terminate(nil)
+        return false
     }
 
     /// A menu-bar app with no window gives no sign it started. Say hello once
