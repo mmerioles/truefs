@@ -302,6 +302,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        // This rewrites a real application. Say so before doing it, not after.
+        let confirm = NSAlert()
+        confirm.messageText = "Set up \(name)?"
+        confirm.informativeText = """
+            truefs will re-sign \(name) so it can load a small add-on at launch. \
+            A full backup is taken first, and if the app doesn't survive it is \
+            put back automatically.
+
+            Some apps don't survive this — Electron apps such as Discord and \
+            Slack in particular. You can always undo it from the truefs menu.
+            """
+        confirm.alertStyle = .warning
+        confirm.addButton(withTitle: "Set Up \(name)")
+        confirm.addButton(withTitle: "Cancel")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
         // Setup re-signs the whole bundle, which takes a moment on large apps.
         let progress = NSAlert()
         progress.messageText = "Setting up \(name)…"
@@ -310,13 +326,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let progressWindow = progress.window
         progressWindow.makeKeyAndOrderFront(nil)
 
-        DispatchQueue.main.async {
-            let result = AppSetup.prepare(url)
+        Task {
+            // Verifies by actually launching it, and rolls back if it fails.
+            let result = await AppSetup.prepareAndVerifyLaunch(url)
             progressWindow.close()
 
             switch result {
             case .success:
-                self.offerRelaunch(url, name: name)
+                self.showAlert(
+                    "\(name) is ready",
+                    "It has been restarted and checked. Press ⌥⌘F in it — and every time you launch it from now on.",
+                    style: .informational)
             case .failed(let reason):
                 self.showAlert("Could not set up \(name)", reason, style: .warning)
             }

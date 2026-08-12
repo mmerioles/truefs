@@ -22,13 +22,22 @@ Menu bar → **Set Up an App…** → pick an app. It restarts once.
 
 After that, launch that app however you normally do and press **⌥⌘F**. The setup is permanent.
 
+Works: Obsidian, VS Code, iTerm, Spotify, and most apps.
+
 ## Apps that can't be set up
 
-Safari, Finder, Mail and TextEdit are on a sealed system volume and can't be modified. Chrome
-refuses to be re-signed. For these, turn on **Fallback Mode** in the menu — it resizes them
-using the Accessibility permission, but can't reach the notch.
+truefs refuses these before touching anything:
 
-Everything else works: Obsidian, VS Code, Ghostty, iTerm, Slack, Notion, and so on.
+- **Discord, Slack, Chrome, Tailscale** and similar — signed with entitlements tied to their
+  developer's Apple team. Only that developer can sign them; re-signed by anyone else, macOS
+  refuses to launch them at all.
+- **Safari, Finder, Mail, TextEdit** — on the sealed system volume.
+
+For these, turn on **Fallback Mode** in the menu. It resizes them using the Accessibility
+permission, but can't reach the notch.
+
+Setting up an app also test-launches it. If it doesn't start, truefs puts the original back
+automatically.
 
 ## Undo
 

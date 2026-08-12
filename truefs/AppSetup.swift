@@ -83,6 +83,25 @@ enum AppSetup {
         appURL.path.hasPrefix("/System/")
     }
 
+    /// Entitlements scoped to the vendor's Apple team. An app carrying these
+    /// can only be signed by that team: re-signed by anyone else, launchd
+    /// rejects it outright (POSIX 163, "Launchd job spawn failed") and the app
+    /// simply will not open. Discord and Slack are in this category.
+    ///
+    /// Detecting this up front matters — the alternative is finding out by
+    /// breaking someone's app.
+    private static let teamScopedEntitlements = [
+        "com.apple.application-identifier",
+        "keychain-access-groups",
+        "com.apple.developer.team-identifier",
+    ]
+
+    static func hasTeamScopedEntitlements(_ appURL: URL) -> Bool {
+        let dumped = (try? runTool(
+            "/usr/bin/codesign", ["-d", "--entitlements", ":-", "--xml", appURL.path])) ?? ""
+        return teamScopedEntitlements.contains { dumped.contains($0) }
+    }
+
     static func preparedApps() -> [URL] {
         (try? FileManager.default.contentsOfDirectory(
             at: backupDirectory, includingPropertiesForKeys: nil))?
@@ -102,6 +121,16 @@ enum AppSetup {
         }
         guard FileManager.default.fileExists(atPath: payloadURL.path) else {
             return .failed("truefs payload is missing. Reinstall truefs.")
+        }
+        guard !hasTeamScopedEntitlements(appURL) else {
+            return .failed("""
+                \(name) is signed with entitlements tied to its developer's Apple \
+                team, so only they can sign it. Re-signed by anyone else, macOS \
+                refuses to launch it at all.
+
+                \(name) has not been touched. Apps like Discord, Slack and Chrome \
+                work this way. Use Fallback Mode for those.
+                """)
         }
 
         // Back up before touching anything, so a failure is always undoable.
@@ -126,13 +155,17 @@ enum AppSetup {
         //    Hardened Runtime + library validation would block the payload
         //    anyway, so both have to go.
         signNestedCode(in: appURL)
-        _ = try? runTool("/usr/bin/codesign", ["--force", "--sign", "-", appURL.path])
+        signPreservingEntitlements(appURL, allowInjection: true)
 
-        // 3. Verify rather than assume. Some apps (Chrome and friends) refuse
-        //    to be re-signed, and a half-prepared app that silently does
-        //    nothing later is much worse than an honest failure now.
+        // 3. Verify rather than assume. Some apps refuse to be re-signed, and
+        //    a half-prepared app is much worse than an honest failure now.
+        //
+        //    The bar is "can this app load our payload", not "is the runtime
+        //    off": a Hardened Runtime app with the two injection exceptions is
+        //    exactly what we want, and is safer than one with no runtime.
         let flags = signingFlags(appURL)
-        if flags.contains("runtime") || flags.contains("library-validation") {
+        let injectable = hasInjectionEntitlements(appURL) || !flags.contains("runtime")
+        if !injectable || flags.contains("library-validation") {
             restore(appURL, silent: true)
             return .failed("""
                 \(name) refuses to be modified — macOS keeps it locked down \
@@ -145,31 +178,123 @@ enum AppSetup {
             return .failed("\(name) could not be set up. It has been left exactly as it was.")
         }
 
-        // 4. Make LaunchServices notice the new Info.plist immediately.
+        // 4. The flags check alone is NOT enough. An app can come out of
+        //    re-signing with the right flags and still be unlaunchable, because
+        //    its nested helpers ended up signed inconsistently with the outer
+        //    bundle. That is exactly how Discord got bricked: flags looked
+        //    correct, the app would not start. A strict deep verify catches it.
+        let verification = (try? runTool(
+            "/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path])) ?? ""
+        if !verification.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            restore(appURL, silent: true)
+            Log.app.error("Deep verify failed for \(name, privacy: .public): \(verification, privacy: .public)")
+            return .failed("""
+                \(name) did not survive re-signing and would not have launched, \
+                so it has been put back exactly as it was. Apps built on Electron \
+                (Discord, Slack, Notion) often refuse this.
+                """)
+        }
+
+        // 5. Make LaunchServices notice the new Info.plist immediately.
         _ = try? runTool(lsregisterPath, ["-f", appURL.path])
 
         Log.app.info("Prepared \(name, privacy: .public)")
         return .success
     }
 
+    /// Prepares an app and then proves it still starts.
+    ///
+    /// Signature checks are not enough: a re-signed app can pass
+    /// `codesign --verify --deep --strict` and still be refused by launchd.
+    /// The only trustworthy check is launching it, so do that, and put the
+    /// original back if it does not come up.
+    static func prepareAndVerifyLaunch(_ appURL: URL) async -> Result {
+        let name = appURL.deletingPathExtension().lastPathComponent
+
+        let result = prepare(appURL)
+        guard case .success = result else { return result }
+
+        // Launch without stealing focus.
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.addsToRecentItems = false
+
+        do {
+            try await NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
+        } catch {
+            restore(appURL, silent: true)
+            Log.app.error("Test launch of \(name, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            return .failed("""
+                \(name) would not start after being set up, so it has been put \
+                back exactly as it was and is safe to use.
+                """)
+        }
+
+        // Launching can "succeed" and the process still die immediately, so
+        // confirm it is genuinely alive a moment later.
+        try? await Task.sleep(nanoseconds: 4_000_000_000)
+        let alive = NSWorkspace.shared.runningApplications.contains {
+            $0.bundleURL?.standardizedFileURL == appURL.standardizedFileURL && !$0.isTerminated
+        }
+        guard alive else {
+            restore(appURL, silent: true)
+            return .failed("""
+                \(name) started and then quit immediately after being set up, so \
+                it has been put back exactly as it was and is safe to use.
+                """)
+        }
+
+        return .success
+    }
+
+    /// Puts the original app back.
+    ///
+    /// Order is critical and was got wrong once, destroying an app: the copy
+    /// is staged alongside the target and only swapped in once it exists, and
+    /// the backup is only deleted after the restored app is verified in place.
+    /// Never delete the only good copy before a replacement is confirmed.
     @discardableResult
     static func restore(_ appURL: URL, silent: Bool = false) -> Result {
         let name = appURL.deletingPathExtension().lastPathComponent
         let backup = backupDirectory.appendingPathComponent(appURL.lastPathComponent)
 
         guard FileManager.default.fileExists(atPath: backup.path) else {
-            return .failed("No backup of \(name) to restore.")
+            return .failed("No backup of \(name) to restore, so nothing was changed.")
         }
+
+        // Stage first, next to the target so the move is on one volume.
+        let staged = appURL.deletingLastPathComponent()
+            .appendingPathComponent(".truefs-restoring-\(appURL.lastPathComponent)")
+        try? FileManager.default.removeItem(at: staged)
+
         do {
-            try? FileManager.default.removeItem(at: appURL)
-            try runTool("/usr/bin/ditto", [backup.path, appURL.path])
-            try? FileManager.default.removeItem(at: backup)
-            _ = try? runTool(lsregisterPath, ["-f", appURL.path])
-            if !silent { Log.app.info("Restored \(name, privacy: .public)") }
-            return .success
+            try runTool("/usr/bin/ditto", [backup.path, staged.path])
         } catch {
-            return .failed("Could not restore \(name): \(error.localizedDescription)")
+            return .failed("Could not stage the restore of \(name); it was left as it is.")
         }
+        guard FileManager.default.fileExists(atPath: staged.path) else {
+            return .failed("Could not stage the restore of \(name); it was left as it is.")
+        }
+
+        // Only now is it safe to remove the modified app.
+        try? FileManager.default.removeItem(at: appURL)
+        do {
+            try FileManager.default.moveItem(at: staged, to: appURL)
+        } catch {
+            // Last-ditch: put the staged copy back by name so the app is not lost.
+            _ = try? runTool("/usr/bin/ditto", [staged.path, appURL.path])
+            try? FileManager.default.removeItem(at: staged)
+        }
+
+        guard FileManager.default.fileExists(atPath: appURL.path) else {
+            return .failed("Restore of \(name) failed. The backup is still at \(backup.path).")
+        }
+
+        // Verified in place — only now discard the backup.
+        try? FileManager.default.removeItem(at: backup)
+        _ = try? runTool(lsregisterPath, ["-f", appURL.path])
+        if !silent { Log.app.info("Restored \(name, privacy: .public)") }
+        return .success
     }
 
     /// Restores every app we have a backup for. Used on uninstall.
@@ -205,6 +330,12 @@ enum AppSetup {
     }
 
     /// Nested code must be signed before the bundle containing it.
+    ///
+    /// Each item keeps its own entitlements. Dropping them is not cosmetic:
+    /// Electron/Chromium helpers carry `allow-jit` and
+    /// `allow-unsigned-executable-memory`, and a renderer re-signed without
+    /// those cannot allocate executable memory, so the app dies at launch with
+    /// no useful error. That is precisely how Discord got bricked.
     private static func signNestedCode(in appURL: URL) {
         let extensions: Set<String> = ["app", "framework", "xpc", "appex", "dylib"]
         let contents = appURL.appendingPathComponent("Contents")
@@ -215,10 +346,72 @@ enum AppSetup {
         for case let url as URL in walker where extensions.contains(url.pathExtension) {
             nested.append(url)
         }
-        // Deepest first.
+        // Deepest first, so inner code is signed before its container.
         for url in nested.sorted(by: { $0.pathComponents.count > $1.pathComponents.count }) {
-            _ = try? runTool("/usr/bin/codesign", ["--force", "--sign", "-", url.path])
+            signPreservingEntitlements(url)
         }
+    }
+
+    /// Entitlements that let a Hardened Runtime app load our payload.
+    ///
+    /// The naive approach — strip the Hardened Runtime — is wrong. Apps that
+    /// need `allow-jit` and friends must keep the runtime, and codesign
+    /// re-enables it anyway when those entitlements are present. Rather than
+    /// fight that, keep the app's protection exactly as the vendor shipped it
+    /// and add only the two exceptions that permit injection.
+    private static let injectionEntitlements = [
+        "com.apple.security.cs.disable-library-validation",
+        "com.apple.security.cs.allow-dyld-environment-variables",
+    ]
+
+    /// Re-signs one item, carrying its existing entitlements across.
+    /// - Parameter allowInjection: add the two exceptions above. Only the main
+    ///   bundle needs them; helpers keep exactly what they shipped with.
+    private static func signPreservingEntitlements(_ url: URL, allowInjection: Bool = false) {
+        var arguments = ["--force", "--sign", "-"]
+
+        let dumped = (try? runTool(
+            "/usr/bin/codesign", ["-d", "--entitlements", ":-", "--xml", url.path])) ?? ""
+
+        var entitlements: [String: Any] = [:]
+        if let start = dumped.range(of: "<?xml"),
+           let data = String(dumped[start.lowerBound...]).data(using: .utf8),
+           let parsed = try? PropertyListSerialization.propertyList(
+            from: data, format: nil) as? [String: Any] {
+            entitlements = parsed
+        }
+
+        if allowInjection {
+            for key in injectionEntitlements { entitlements[key] = true }
+        }
+
+        var temporaryFile: URL?
+        if !entitlements.isEmpty,
+           let data = try? PropertyListSerialization.data(
+            fromPropertyList: entitlements, format: .xml, options: 0) {
+            let file = FileManager.default.temporaryDirectory
+                .appendingPathComponent("truefs-ent-\(UUID().uuidString).plist")
+            if (try? data.write(to: file)) != nil {
+                arguments += ["--entitlements", file.path]
+                temporaryFile = file
+            }
+        }
+
+        // Keep the Hardened Runtime if the app shipped with it: the exceptions
+        // above are what make injection possible, not the absence of runtime.
+        if signingFlags(url).contains("runtime") {
+            arguments += ["--options", "runtime"]
+        }
+
+        arguments.append(url.path)
+        _ = try? runTool("/usr/bin/codesign", arguments)
+        if let temporaryFile { try? FileManager.default.removeItem(at: temporaryFile) }
+    }
+
+    private static func hasInjectionEntitlements(_ url: URL) -> Bool {
+        let dumped = (try? runTool(
+            "/usr/bin/codesign", ["-d", "--entitlements", ":-", "--xml", url.path])) ?? ""
+        return injectionEntitlements.allSatisfy { dumped.contains($0) }
     }
 
     private static func signingFlags(_ appURL: URL) -> String {
