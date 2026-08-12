@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>truefs</string>
+	<key>CFBundleDisplayName</key>
+	<string>truefs</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.truefs.app</string>
+	<key>CFBundleExecutable</key>
+	<string>truefs</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+
+	<!-- Menu-bar only: no Dock icon, no app switcher entry. -->
+	<key>LSUIElement</key>
+	<true/>
+
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+
+	<!-- We are notch-aware; never let macOS letterbox us below the camera. -->
+	<key>NSPrefersDisplaySafeAreaCompatibilityMode</key>
+	<false/>
+
+	<key>NSHumanReadableCopyright</key>
+	<string>truefs</string>
+</dict>
+</plist>
