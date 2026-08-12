@@ -119,6 +119,7 @@ static void EnterFullScreen(NSWindow *window) {
         @"options": @(NSApp.presentationOptions),
         @"maxSize": [NSValue valueWithSize:window.maxSize],
         @"minSize": [NSValue valueWithSize:window.minSize],
+        @"behavior": @(window.collectionBehavior),
     };
 
     // Auto-hide the menu bar and Dock. Without this the menu bar keeps drawing
@@ -179,9 +180,48 @@ static void ExitFullScreen(NSWindow *window) {
     window.maxSize = [saved[@"maxSize"] sizeValue];
     window.minSize = [saved[@"minSize"] sizeValue];
 
+    // Going borderless tears down the title bar, and putting the style mask
+    // back does not reliably bring the close/minimise/zoom buttons with it —
+    // the window ends up with no way to close it. Unhide them explicitly.
+    NSWindowButton buttons[] = {
+        NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton,
+    };
+    for (int i = 0; i < 3; i++) {
+        NSButton *button = [window standardWindowButton:buttons[i]];
+        if (button) {
+            button.hidden = NO;
+            button.alphaValue = 1.0;
+        }
+    }
+
+    NSRect target = [saved[@"frame"] rectValue];
+
+    // If the saved frame is no longer on any display (screen arrangement
+    // changed, or the window drifted onto another Space), it would come back
+    // invisible. Centre it on the main screen instead of losing it.
+    BOOL visibleSomewhere = NO;
+    for (NSScreen *screen in NSScreen.screens) {
+        if (NSIntersectsRect(target, screen.frame)) { visibleSomewhere = YES; break; }
+    }
+    if (!visibleSomewhere) {
+        NSRect bounds = NSScreen.mainScreen.visibleFrame;
+        target.origin.x = NSMidX(bounds) - target.size.width / 2;
+        target.origin.y = NSMidY(bounds) - target.size.height / 2;
+        NSLog(@"[truefs] saved frame was off-screen; re-centring");
+    }
+
     gBypassConstrain = YES;
-    [window setFrame:[saved[@"frame"] rectValue] display:YES];
+    [window setFrame:target display:YES];
     gBypassConstrain = NO;
+
+    // Make sure the window actually comes back to the user. Going borderless
+    // and back can leave the app hidden or the window parked on another Space,
+    // which looks exactly like it vanished.
+    window.collectionBehavior |= NSWindowCollectionBehaviorMoveToActiveSpace;
+    [NSApp unhide:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [window deminiaturize:nil];
+    [window makeKeyAndOrderFront:nil];
 
     [gManaged removeObjectForKey:key];
     NSLog(@"[truefs] restored -> %@", NSStringFromRect(window.frame));

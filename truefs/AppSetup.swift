@@ -214,6 +214,23 @@ enum AppSetup {
         let result = prepare(appURL)
         guard case .success = result else { return result }
 
+        // The add-on is only loaded at launch, so an app that is already
+        // running has to be restarted. Without this, openApplication just
+        // activates the existing process, the add-on never loads, and the
+        // test below passes on a process that cannot actually do anything.
+        if let running = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleURL?.standardizedFileURL == appURL.standardizedFileURL && !$0.isTerminated
+        }) {
+            Log.app.info("Restarting \(name, privacy: .public) so the add-on loads")
+            running.terminate()
+            for _ in 0..<20 {
+                if running.isTerminated { break }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            if !running.isTerminated { running.forceTerminate() }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+
         // Launch without stealing focus.
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
@@ -233,10 +250,10 @@ enum AppSetup {
         // Launching can "succeed" and the process still die immediately, so
         // confirm it is genuinely alive a moment later.
         try? await Task.sleep(nanoseconds: 4_000_000_000)
-        let alive = NSWorkspace.shared.runningApplications.contains {
+        let running = NSWorkspace.shared.runningApplications.first {
             $0.bundleURL?.standardizedFileURL == appURL.standardizedFileURL && !$0.isTerminated
         }
-        guard alive else {
+        guard let running else {
             restore(appURL, silent: true)
             return .failed("""
                 \(name) started and then quit immediately after being set up, so \
@@ -244,7 +261,42 @@ enum AppSetup {
                 """)
         }
 
+        // Being alive is not the same as being set up. Ask the add-on to
+        // answer: if it is not loaded, the hotkey would silently do nothing
+        // and the user would be told everything was fine.
+        guard await addOnResponds(pid: running.processIdentifier) else {
+            restore(appURL, silent: true)
+            return .failed("""
+                \(name) starts, but the truefs add-on didn't load into it, so \
+                ⌥⌘F would do nothing. It has been put back exactly as it was.
+                """)
+        }
+
         return .success
+    }
+
+    /// Pings the add-on inside a running app and waits briefly for its reply.
+    /// Uses the restore message, which is harmless when nothing is fullscreen.
+    private static func addOnResponds(pid: pid_t) async -> Bool {
+        let center = DistributedNotificationCenter.default()
+        var replied = false
+
+        let observer = center.addObserver(
+            forName: Notification.Name("com.truefs.ack"), object: nil, queue: .main
+        ) { note in
+            if (note.userInfo?["pid"] as? String).flatMap(pid_t.init) == pid { replied = true }
+        }
+        defer { center.removeObserver(observer) }
+
+        center.postNotificationName(
+            Notification.Name("com.truefs.restore"), object: nil,
+            userInfo: ["pid": String(pid)], deliverImmediately: true)
+
+        for _ in 0..<10 {
+            if replied { return true }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return replied
     }
 
     /// Puts the original app back.
